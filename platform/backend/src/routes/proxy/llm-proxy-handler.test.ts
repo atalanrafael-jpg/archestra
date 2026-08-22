@@ -1531,10 +1531,54 @@ describe("LLM Proxy Handler — recordBlockedToolSpans", () => {
       );
     });
 
+    // The streaming path decides the refusal inside a try and writes the
+    // interaction in the finally, so the marker has to survive that hop — a row
+    // that does not say it was refused is indistinguishable from a healthy one.
+    test("a streamed refusal marks the interaction row", async () => {
+      anthropicStubOptions.toolUseBetweenText = true;
+      anthropicStubOptions.streamStopReason = "tool_use";
+
+      mockEvaluatePolicies.mockResolvedValue({
+        refusalMessage: "Tool get_weather is not enabled here",
+        contentMessage: "Tool get_weather is not enabled here",
+        reason: "Tool invocation blocked: disabled for conversation",
+        blockedToolName: "get_weather",
+        toolInput: {},
+        allToolCallNames: ["get_weather"],
+      } satisfies PolicyBlockResult);
+
+      await app.inject({
+        method: "POST",
+        url: `/v1/anthropic/${testAgent.id}/v1/messages`,
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": "test-key",
+          "anthropic-version": "2023-06-01",
+        },
+        payload: {
+          model: "claude-3-5-sonnet-20241022",
+          max_tokens: 1024,
+          messages: [{ role: "user", content: "What's the weather?" }],
+          stream: true,
+        },
+      });
+
+      const [interaction] = await InteractionModel.getAllInteractionsForProfile(
+        testAgent.id,
+      );
+      expect(interaction.toolCallBlock).toEqual({
+        reason: "Tool invocation blocked: disabled for conversation",
+        blockedToolCallCount: 1,
+      });
+    });
+
     // A refusal replaces the recorded turn with the refusal text alone, so the
     // text the client already saw streaming is not in the record. Pinned as the
     // existing behaviour: withholding tool calls does not change it either way.
-    test("a streamed refusal records the refusal text alone", async () => {
+    // Both text blocks streamed live to the client before the gate refused the
+    // call between them, so the record has to carry them and then the refusal.
+    // Recording the refusal alone erased the model's own answer from history.
+    test("a streamed refusal keeps the text the client already received", async () => {
       anthropicStubOptions.toolUseBetweenText = true;
       anthropicStubOptions.streamStopReason = "tool_use";
 
@@ -1570,8 +1614,13 @@ describe("LLM Proxy Handler — recordBlockedToolSpans", () => {
         content: { type: string; text?: string }[];
       };
       expect(logged.content.map((block) => block.text)).toEqual([
+        "Let me check.Then I will summarise.",
         "Tool get_weather is not enabled here",
       ]);
+      // The blocked call was never delivered, so it stays out of the record.
+      expect(logged.content.some((block) => block.type === "tool_use")).toBe(
+        false,
+      );
     });
 
     // Holding tool calls until the gate decides moves them behind any text that
